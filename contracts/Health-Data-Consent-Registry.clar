@@ -1,0 +1,244 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_UNAUTHORIZED (err u100))
+(define-constant ERR_NOT_FOUND (err u101))
+(define-constant ERR_ALREADY_EXISTS (err u102))
+(define-constant ERR_INVALID_DURATION (err u103))
+(define-constant ERR_CONSENT_EXPIRED (err u104))
+(define-constant ERR_INVALID_PATIENT (err u105))
+
+(define-map patients
+  { patient: principal }
+  {
+    name: (string-ascii 100),
+    email: (string-ascii 100),
+    phone: (string-ascii 20),
+    registered-at: uint,
+    active: bool
+  }
+)
+
+(define-map healthcare-providers
+  { provider: principal }
+  {
+    name: (string-ascii 100),
+    license-number: (string-ascii 50),
+    specialty: (string-ascii 100),
+    verified: bool,
+    registered-at: uint
+  }
+)
+
+(define-map consent-records
+  { patient: principal, provider: principal, record-type: (string-ascii 50) }
+  {
+    granted-at: uint,
+    expires-at: uint,
+    purpose: (string-ascii 200),
+    active: bool,
+    access-count: uint,
+    last-accessed: uint
+  }
+)
+
+(define-map access-logs
+  { log-id: uint }
+  {
+    patient: principal,
+    provider: principal,
+    record-type: (string-ascii 50),
+    accessed-at: uint,
+    purpose: (string-ascii 200)
+  }
+)
+
+(define-data-var next-log-id uint u1)
+
+(define-public (register-patient (name (string-ascii 100)) (email (string-ascii 100)) (phone (string-ascii 20)))
+  (let ((patient tx-sender))
+    (asserts! (is-none (map-get? patients { patient: patient })) ERR_ALREADY_EXISTS)
+    (map-set patients
+      { patient: patient }
+      {
+        name: name,
+        email: email,
+        phone: phone,
+        registered-at: stacks-block-height,
+        active: true
+      }
+    )
+    (ok patient)
+  )
+)
+
+(define-public (register-healthcare-provider (name (string-ascii 100)) (license-number (string-ascii 50)) (specialty (string-ascii 100)))
+  (let ((provider tx-sender))
+    (asserts! (is-none (map-get? healthcare-providers { provider: provider })) ERR_ALREADY_EXISTS)
+    (map-set healthcare-providers
+      { provider: provider }
+      {
+        name: name,
+        license-number: license-number,
+        specialty: specialty,
+        verified: false,
+        registered-at: stacks-block-height
+      }
+    )
+    (ok provider)
+  )
+)
+
+(define-public (verify-healthcare-provider (provider principal))
+  (let ((provider-data (unwrap! (map-get? healthcare-providers { provider: provider }) ERR_NOT_FOUND)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-set healthcare-providers
+      { provider: provider }
+      (merge provider-data { verified: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (grant-consent (provider principal) (record-type (string-ascii 50)) (duration-blocks uint) (purpose (string-ascii 200)))
+  (let (
+    (patient tx-sender)
+    (expires-at (+ stacks-block-height duration-blocks))
+    (provider-data (unwrap! (map-get? healthcare-providers { provider: provider }) ERR_NOT_FOUND))
+  )
+    (asserts! (is-some (map-get? patients { patient: patient })) ERR_INVALID_PATIENT)
+    (asserts! (get verified provider-data) ERR_UNAUTHORIZED)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (map-set consent-records
+      { patient: patient, provider: provider, record-type: record-type }
+      {
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        purpose: purpose,
+        active: true,
+        access-count: u0,
+        last-accessed: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-consent (provider principal) (record-type (string-ascii 50)))
+  (let (
+    (patient tx-sender)
+    (consent-key { patient: patient, provider: provider, record-type: record-type })
+    (consent-data (unwrap! (map-get? consent-records consent-key) ERR_NOT_FOUND))
+  )
+    (map-set consent-records
+      consent-key
+      (merge consent-data { active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (access-health-record (patient principal) (record-type (string-ascii 50)) (access-purpose (string-ascii 200)))
+  (let (
+    (provider tx-sender)
+    (consent-key { patient: patient, provider: provider, record-type: record-type })
+    (consent-data (unwrap! (map-get? consent-records consent-key) ERR_NOT_FOUND))
+    (log-id (var-get next-log-id))
+  )
+    (asserts! (get active consent-data) ERR_UNAUTHORIZED)
+    (asserts! (< stacks-block-height (get expires-at consent-data)) ERR_CONSENT_EXPIRED)
+    (map-set consent-records
+      consent-key
+      (merge consent-data {
+        access-count: (+ (get access-count consent-data) u1),
+        last-accessed: stacks-block-height
+      })
+    )
+    (map-set access-logs
+      { log-id: log-id }
+      {
+        patient: patient,
+        provider: provider,
+        record-type: record-type,
+        accessed-at: stacks-block-height,
+        purpose: access-purpose
+      }
+    )
+    (var-set next-log-id (+ log-id u1))
+    (ok log-id)
+  )
+)
+
+(define-public (extend-consent (provider principal) (record-type (string-ascii 50)) (additional-blocks uint))
+  (let (
+    (patient tx-sender)
+    (consent-key { patient: patient, provider: provider, record-type: record-type })
+    (consent-data (unwrap! (map-get? consent-records consent-key) ERR_NOT_FOUND))
+  )
+    (asserts! (get active consent-data) ERR_UNAUTHORIZED)
+    (asserts! (> additional-blocks u0) ERR_INVALID_DURATION)
+    (map-set consent-records
+      consent-key
+      (merge consent-data {
+        expires-at: (+ (get expires-at consent-data) additional-blocks)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-patient-info (patient principal))
+  (map-get? patients { patient: patient })
+)
+
+(define-read-only (get-provider-info (provider principal))
+  (map-get? healthcare-providers { provider: provider })
+)
+
+(define-read-only (get-consent-status (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (let ((consent-data (map-get? consent-records { patient: patient, provider: provider, record-type: record-type })))
+    (match consent-data
+      consent-info
+      (some {
+        active: (get active consent-info),
+        expires-at: (get expires-at consent-info),
+        expired: (>= stacks-block-height (get expires-at consent-info)),
+        access-count: (get access-count consent-info),
+        last-accessed: (get last-accessed consent-info),
+        purpose: (get purpose consent-info)
+      })
+      none
+    )
+  )
+)
+
+(define-read-only (get-patient-consents (patient principal))
+  (ok patient)
+)
+
+(define-read-only (get-provider-access-rights (provider principal))
+  (ok provider)
+)
+
+(define-read-only (get-access-log (log-id uint))
+  (map-get? access-logs { log-id: log-id })
+)
+
+(define-read-only (is-consent-valid (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (let ((consent-data (map-get? consent-records { patient: patient, provider: provider, record-type: record-type })))
+    (match consent-data
+      consent-info
+      (and
+        (get active consent-info)
+        (< stacks-block-height (get expires-at consent-info))
+      )
+      false
+    )
+  )
+)
+
+(define-read-only (get-contract-info)
+  {
+    owner: CONTRACT_OWNER,
+    current-block: stacks-block-height,
+    next-log-id: (var-get next-log-id)
+  }
+)
