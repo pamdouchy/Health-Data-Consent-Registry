@@ -5,6 +5,10 @@
 (define-constant ERR_INVALID_DURATION (err u103))
 (define-constant ERR_CONSENT_EXPIRED (err u104))
 (define-constant ERR_INVALID_PATIENT (err u105))
+(define-constant ERR_EMERGENCY_UNAUTHORIZED (err u106))
+(define-constant ERR_EMERGENCY_CONTACT_EXISTS (err u107))
+(define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u108))
+
 
 (define-map patients
   { patient: principal }
@@ -241,4 +245,113 @@
     current-block: stacks-block-height,
     next-log-id: (var-get next-log-id)
   }
+)
+
+(define-map emergency-contacts
+  { patient: principal, emergency-contact: principal }
+  {
+    contact-name: (string-ascii 100),
+    relationship: (string-ascii 50),
+    authorized-at: uint,
+    active: bool,
+    last-used: uint,
+    usage-count: uint
+  }
+)
+
+(define-map emergency-access-logs
+  { log-id: uint }
+  {
+    patient: principal,
+    emergency-contact: principal,
+    provider: principal,
+    record-type: (string-ascii 50),
+    accessed-at: uint,
+    justification: (string-ascii 200)
+  }
+)
+
+(define-data-var next-emergency-log-id uint u1)
+
+(define-public (add-emergency-contact (emergency-contact principal) (contact-name (string-ascii 100)) (relationship (string-ascii 50)))
+  (let ((patient tx-sender))
+    (asserts! (is-some (map-get? patients { patient: patient })) ERR_INVALID_PATIENT)
+    (asserts! (is-none (map-get? emergency-contacts { patient: patient, emergency-contact: emergency-contact })) ERR_EMERGENCY_CONTACT_EXISTS)
+    (map-set emergency-contacts
+      { patient: patient, emergency-contact: emergency-contact }
+      {
+        contact-name: contact-name,
+        relationship: relationship,
+        authorized-at: stacks-block-height,
+        active: true,
+        last-used: u0,
+        usage-count: u0
+      }
+    )
+    (ok emergency-contact)
+  )
+)
+
+(define-public (remove-emergency-contact (emergency-contact principal))
+  (let (
+    (patient tx-sender)
+    (contact-key { patient: patient, emergency-contact: emergency-contact })
+    (contact-data (unwrap! (map-get? emergency-contacts contact-key) ERR_EMERGENCY_CONTACT_NOT_FOUND))
+  )
+    (map-set emergency-contacts
+      contact-key
+      (merge contact-data { active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (emergency-access-health-record (patient principal) (provider principal) (record-type (string-ascii 50)) (justification (string-ascii 200)))
+  (let (
+    (emergency-contact tx-sender)
+    (contact-key { patient: patient, emergency-contact: emergency-contact })
+    (contact-data (unwrap! (map-get? emergency-contacts contact-key) ERR_EMERGENCY_CONTACT_NOT_FOUND))
+    (provider-data (unwrap! (map-get? healthcare-providers { provider: provider }) ERR_NOT_FOUND))
+    (emergency-log-id (var-get next-emergency-log-id))
+  )
+    (asserts! (get active contact-data) ERR_EMERGENCY_UNAUTHORIZED)
+    (asserts! (get verified provider-data) ERR_UNAUTHORIZED)
+    (map-set emergency-contacts
+      contact-key
+      (merge contact-data {
+        last-used: stacks-block-height,
+        usage-count: (+ (get usage-count contact-data) u1)
+      })
+    )
+    (map-set emergency-access-logs
+      { log-id: emergency-log-id }
+      {
+        patient: patient,
+        emergency-contact: emergency-contact,
+        provider: provider,
+        record-type: record-type,
+        accessed-at: stacks-block-height,
+        justification: justification
+      }
+    )
+    (var-set next-emergency-log-id (+ emergency-log-id u1))
+    (ok emergency-log-id)
+  )
+)
+
+(define-read-only (get-emergency-contact-info (patient principal) (emergency-contact principal))
+  (map-get? emergency-contacts { patient: patient, emergency-contact: emergency-contact })
+)
+
+(define-read-only (get-emergency-access-log (log-id uint))
+  (map-get? emergency-access-logs { log-id: log-id })
+)
+
+(define-read-only (is-emergency-contact-active (patient principal) (emergency-contact principal))
+  (let ((contact-data (map-get? emergency-contacts { patient: patient, emergency-contact: emergency-contact })))
+    (match contact-data
+      contact-info (get active contact-info)
+      false
+    )
+  )
 )
