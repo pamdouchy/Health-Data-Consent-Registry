@@ -9,6 +9,10 @@
 (define-constant ERR_EMERGENCY_CONTACT_EXISTS (err u107))
 (define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u108))
 
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u109))
+(define-constant ERR_TEMPLATE_EXISTS (err u110))
+(define-constant ERR_INVALID_TEMPLATE (err u111))
+
 
 (define-map patients
   { patient: principal }
@@ -354,4 +358,94 @@
       false
     )
   )
+)
+
+
+(define-map consent-templates
+  { patient: principal, template-id: uint }
+  {
+    template-name: (string-ascii 100),
+    record-type: (string-ascii 50),
+    default-duration: uint,
+    default-purpose: (string-ascii 200),
+    created-at: uint,
+    active: bool,
+    usage-count: uint
+  }
+)
+
+(define-data-var next-template-id uint u1)
+
+(define-public (create-consent-template 
+  (template-name (string-ascii 100)) 
+  (record-type (string-ascii 50)) 
+  (default-duration uint) 
+  (default-purpose (string-ascii 200)))
+  (let (
+    (patient tx-sender)
+    (template-id (var-get next-template-id))
+  )
+    (asserts! (is-some (map-get? patients { patient: patient })) ERR_INVALID_PATIENT)
+    (asserts! (> default-duration u0) ERR_INVALID_DURATION)
+    (map-set consent-templates
+      { patient: patient, template-id: template-id }
+      {
+        template-name: template-name,
+        record-type: record-type,
+        default-duration: default-duration,
+        default-purpose: default-purpose,
+        created-at: stacks-block-height,
+        active: true,
+        usage-count: u0
+      }
+    )
+    (var-set next-template-id (+ template-id u1))
+    (ok template-id)
+  )
+)
+
+(define-public (apply-consent-template (template-id uint) (provider principal))
+  (let (
+    (patient tx-sender)
+    (template-key { patient: patient, template-id: template-id })
+    (template-data (unwrap! (map-get? consent-templates template-key) ERR_TEMPLATE_NOT_FOUND))
+    (provider-data (unwrap! (map-get? healthcare-providers { provider: provider }) ERR_NOT_FOUND))
+  )
+    (asserts! (get active template-data) ERR_INVALID_TEMPLATE)
+    (asserts! (get verified provider-data) ERR_UNAUTHORIZED)
+    (map-set consent-records
+      { patient: patient, provider: provider, record-type: (get record-type template-data) }
+      {
+        granted-at: stacks-block-height,
+        expires-at: (+ stacks-block-height (get default-duration template-data)),
+        purpose: (get default-purpose template-data),
+        active: true,
+        access-count: u0,
+        last-accessed: u0
+      }
+    )
+    (map-set consent-templates
+      template-key
+      (merge template-data { usage-count: (+ (get usage-count template-data) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (deactivate-consent-template (template-id uint))
+  (let (
+    (patient tx-sender)
+    (template-key { patient: patient, template-id: template-id })
+    (template-data (unwrap! (map-get? consent-templates template-key) ERR_TEMPLATE_NOT_FOUND))
+  )
+    (map-set consent-templates
+      template-key
+      (merge template-data { active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-consent-template (patient principal) (template-id uint))
+  (map-get? consent-templates { patient: patient, template-id: template-id })
 )
