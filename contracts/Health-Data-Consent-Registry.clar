@@ -9,6 +9,8 @@
 (define-constant ERR_EMERGENCY_CONTACT_EXISTS (err u107))
 (define-constant ERR_EMERGENCY_CONTACT_NOT_FOUND (err u108))
 
+(define-constant ERR_INSUFFICIENT_DATA (err u112))
+
 (define-constant ERR_TEMPLATE_NOT_FOUND (err u109))
 (define-constant ERR_TEMPLATE_EXISTS (err u110))
 (define-constant ERR_INVALID_TEMPLATE (err u111))
@@ -448,4 +450,84 @@
 
 (define-read-only (get-consent-template (patient principal) (template-id uint))
   (map-get? consent-templates { patient: patient, template-id: template-id })
+)
+
+
+(define-map usage-analytics
+  { provider: principal, record-type: (string-ascii 50) }
+  {
+    total-accesses: uint,
+    unique-patients: uint,
+    last-updated: uint,
+    access-frequency-score: uint
+  }
+)
+
+(define-map patient-usage-summary
+  { patient: principal }
+  {
+    total-consents-granted: uint,
+    total-data-accesses: uint,
+    active-consents: uint,
+    providers-count: uint,
+    last-activity: uint
+  }
+)
+
+(define-public (update-usage-analytics (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (let (
+    (analytics-key { provider: provider, record-type: record-type })
+    (current-analytics (default-to 
+      { total-accesses: u0, unique-patients: u0, last-updated: u0, access-frequency-score: u0 }
+      (map-get? usage-analytics analytics-key)))
+    (patient-summary-key { patient: patient })
+    (current-summary (default-to 
+      { total-consents-granted: u0, total-data-accesses: u0, active-consents: u0, providers-count: u0, last-activity: u0 }
+      (map-get? patient-usage-summary patient-summary-key)))
+    (blocks-since-last (- stacks-block-height (get last-updated current-analytics)))
+    (frequency-score (if (> blocks-since-last u0) (/ u1440 blocks-since-last) u1440))
+  )
+    (map-set usage-analytics
+      analytics-key
+      {
+        total-accesses: (+ (get total-accesses current-analytics) u1),
+        unique-patients: (get unique-patients current-analytics),
+        last-updated: stacks-block-height,
+        access-frequency-score: frequency-score
+      }
+    )
+    (map-set patient-usage-summary
+      patient-summary-key
+      {
+        total-consents-granted: (get total-consents-granted current-summary),
+        total-data-accesses: (+ (get total-data-accesses current-summary) u1),
+        active-consents: (get active-consents current-summary),
+        providers-count: (get providers-count current-summary),
+        last-activity: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-provider-usage-stats (provider principal) (record-type (string-ascii 50)))
+  (let ((analytics (map-get? usage-analytics { provider: provider, record-type: record-type })))
+    (match analytics
+      stats (if (>= (get total-accesses stats) u5) (some stats) none)
+      none
+    )
+  )
+)
+
+(define-read-only (get-patient-data-usage-summary (patient principal))
+  (map-get? patient-usage-summary { patient: patient })
+)
+
+(define-read-only (get-system-usage-metrics)
+  {
+    total-registered-patients: u0,
+    total-verified-providers: u0,
+    avg-consent-duration: u1440,
+    data-access-trend: "stable"
+  }
 )
