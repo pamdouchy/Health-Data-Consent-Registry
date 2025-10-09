@@ -15,6 +15,10 @@
 (define-constant ERR_TEMPLATE_EXISTS (err u110))
 (define-constant ERR_INVALID_TEMPLATE (err u111))
 
+(define-constant ERR_DELEGATION_EXISTS (err u113))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u114))
+(define-constant ERR_DELEGATION_EXPIRED (err u115))
+(define-constant ERR_NOT_DELEGATE (err u116))
 
 (define-map patients
   { patient: principal }
@@ -530,4 +534,128 @@
     avg-consent-duration: u1440,
     data-access-trend: "stable"
   }
+)
+
+
+(define-map delegations
+  { patient: principal, delegate: principal }
+  {
+    delegate-name: (string-ascii 100),
+    authorized-at: uint,
+    expires-at: uint,
+    can-grant: bool,
+    can-revoke: bool,
+    can-extend: bool,
+    active: bool,
+    actions-taken: uint
+  }
+)
+
+(define-map delegation-action-logs
+  { log-id: uint }
+  {
+    patient: principal,
+    delegate: principal,
+    action-type: (string-ascii 20),
+    target-provider: principal,
+    record-type: (string-ascii 50),
+    performed-at: uint
+  }
+)
+
+(define-data-var next-delegation-log-id uint u1)
+
+(define-public (create-delegation (delegate principal) (delegate-name (string-ascii 100)) (duration-blocks uint) (can-grant bool) (can-revoke bool) (can-extend bool))
+  (let (
+    (patient tx-sender)
+    (expires-at (+ stacks-block-height duration-blocks))
+  )
+    (asserts! (is-some (map-get? patients { patient: patient })) ERR_INVALID_PATIENT)
+    (asserts! (is-none (map-get? delegations { patient: patient, delegate: delegate })) ERR_DELEGATION_EXISTS)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (map-set delegations
+      { patient: patient, delegate: delegate }
+      {
+        delegate-name: delegate-name,
+        authorized-at: stacks-block-height,
+        expires-at: expires-at,
+        can-grant: can-grant,
+        can-revoke: can-revoke,
+        can-extend: can-extend,
+        active: true,
+        actions-taken: u0
+      }
+    )
+    (ok delegate)
+  )
+)
+
+(define-public (revoke-delegation (delegate principal))
+  (let (
+    (patient tx-sender)
+    (delegation-key { patient: patient, delegate: delegate })
+    (delegation-data (unwrap! (map-get? delegations delegation-key) ERR_DELEGATION_NOT_FOUND))
+  )
+    (map-set delegations delegation-key (merge delegation-data { active: false }))
+    (ok true)
+  )
+)
+
+(define-public (delegated-grant-consent (patient principal) (provider principal) (record-type (string-ascii 50)) (duration-blocks uint) (purpose (string-ascii 200)))
+  (let (
+    (delegate tx-sender)
+    (delegation-key { patient: patient, delegate: delegate })
+    (delegation-data (unwrap! (map-get? delegations delegation-key) ERR_DELEGATION_NOT_FOUND))
+    (expires-at (+ stacks-block-height duration-blocks))
+    (provider-data (unwrap! (map-get? healthcare-providers { provider: provider }) ERR_NOT_FOUND))
+    (delegation-log-id (var-get next-delegation-log-id))
+  )
+    (asserts! (get active delegation-data) ERR_NOT_DELEGATE)
+    (asserts! (< stacks-block-height (get expires-at delegation-data)) ERR_DELEGATION_EXPIRED)
+    (asserts! (get can-grant delegation-data) ERR_UNAUTHORIZED)
+    (asserts! (get verified provider-data) ERR_UNAUTHORIZED)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (map-set consent-records
+      { patient: patient, provider: provider, record-type: record-type }
+      {
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        purpose: purpose,
+        active: true,
+        access-count: u0,
+        last-accessed: u0
+      }
+    )
+    (map-set delegations delegation-key (merge delegation-data { actions-taken: (+ (get actions-taken delegation-data) u1) }))
+    (map-set delegation-action-logs
+      { log-id: delegation-log-id }
+      {
+        patient: patient,
+        delegate: delegate,
+        action-type: "grant",
+        target-provider: provider,
+        record-type: record-type,
+        performed-at: stacks-block-height
+      }
+    )
+    (var-set next-delegation-log-id (+ delegation-log-id u1))
+    (ok true)
+  )
+)
+
+(define-read-only (get-delegation-info (patient principal) (delegate principal))
+  (map-get? delegations { patient: patient, delegate: delegate })
+)
+
+(define-read-only (get-delegation-action-log (log-id uint))
+  (map-get? delegation-action-logs { log-id: log-id })
+)
+
+(define-read-only (is-active-delegate (patient principal) (delegate principal))
+  (let ((delegation-data (map-get? delegations { patient: patient, delegate: delegate })))
+    (match delegation-data
+      delegation-info (and (get active delegation-info) (< stacks-block-height (get expires-at delegation-info)))
+      false
+    )
+  )
 )
