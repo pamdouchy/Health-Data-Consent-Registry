@@ -20,6 +20,10 @@
 (define-constant ERR_DELEGATION_EXPIRED (err u115))
 (define-constant ERR_NOT_DELEGATE (err u116))
 
+(define-constant ERR_AUTO_RENEWAL_NOT_ENABLED (err u117))
+(define-constant ERR_RENEWAL_LIMIT_REACHED (err u118))
+(define-constant ERR_TOO_EARLY_TO_RENEW (err u119))
+
 (define-map patients
   { patient: principal }
   {
@@ -658,4 +662,154 @@
       false
     )
   )
+)
+
+(define-map auto-renewal-settings
+  { patient: principal, provider: principal, record-type: (string-ascii 50) }
+  {
+    enabled: bool,
+    renewal-duration: uint,
+    max-renewals: uint,
+    renewals-used: uint,
+    threshold-blocks: uint,
+    last-renewed-at: uint,
+    configured-at: uint
+  }
+)
+
+(define-map expiration-notifications
+  { provider: principal, patient: principal, record-type: (string-ascii 50) }
+  {
+    subscribed: bool,
+    notification-threshold: uint,
+    subscribed-at: uint,
+    last-notified: uint
+  }
+)
+
+(define-public (configure-auto-renewal 
+  (provider principal) 
+  (record-type (string-ascii 50)) 
+  (renewal-duration uint) 
+  (max-renewals uint) 
+  (threshold-blocks uint))
+  (let (
+    (patient tx-sender)
+    (renewal-key { patient: patient, provider: provider, record-type: record-type })
+  )
+    (asserts! (is-some (map-get? consent-records { patient: patient, provider: provider, record-type: record-type })) ERR_NOT_FOUND)
+    (asserts! (> renewal-duration u0) ERR_INVALID_DURATION)
+    (asserts! (> max-renewals u0) ERR_INVALID_DURATION)
+    (map-set auto-renewal-settings
+      renewal-key
+      {
+        enabled: true,
+        renewal-duration: renewal-duration,
+        max-renewals: max-renewals,
+        renewals-used: u0,
+        threshold-blocks: threshold-blocks,
+        last-renewed-at: u0,
+        configured-at: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-auto-renewal (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (let (
+    (renewal-key { patient: patient, provider: provider, record-type: record-type })
+    (renewal-settings (unwrap! (map-get? auto-renewal-settings renewal-key) ERR_AUTO_RENEWAL_NOT_ENABLED))
+    (consent-key { patient: patient, provider: provider, record-type: record-type })
+    (consent-data (unwrap! (map-get? consent-records consent-key) ERR_NOT_FOUND))
+    (blocks-until-expiration (- (get expires-at consent-data) stacks-block-height))
+  )
+    (asserts! (get enabled renewal-settings) ERR_AUTO_RENEWAL_NOT_ENABLED)
+    (asserts! (< (get renewals-used renewal-settings) (get max-renewals renewal-settings)) ERR_RENEWAL_LIMIT_REACHED)
+    (asserts! (<= blocks-until-expiration (get threshold-blocks renewal-settings)) ERR_TOO_EARLY_TO_RENEW)
+    (asserts! (get active consent-data) ERR_UNAUTHORIZED)
+    (map-set consent-records
+      consent-key
+      (merge consent-data {
+        expires-at: (+ (get expires-at consent-data) (get renewal-duration renewal-settings))
+      })
+    )
+    (map-set auto-renewal-settings
+      renewal-key
+      (merge renewal-settings {
+        renewals-used: (+ (get renewals-used renewal-settings) u1),
+        last-renewed-at: stacks-block-height
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (disable-auto-renewal (provider principal) (record-type (string-ascii 50)))
+  (let (
+    (patient tx-sender)
+    (renewal-key { patient: patient, provider: provider, record-type: record-type })
+    (renewal-settings (unwrap! (map-get? auto-renewal-settings renewal-key) ERR_AUTO_RENEWAL_NOT_ENABLED))
+  )
+    (map-set auto-renewal-settings
+      renewal-key
+      (merge renewal-settings { enabled: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (subscribe-expiration-notification (patient principal) (record-type (string-ascii 50)) (notification-threshold uint))
+  (let (
+    (provider tx-sender)
+    (notification-key { provider: provider, patient: patient, record-type: record-type })
+  )
+    (asserts! (is-some (map-get? consent-records { patient: patient, provider: provider, record-type: record-type })) ERR_NOT_FOUND)
+    (map-set expiration-notifications
+      notification-key
+      {
+        subscribed: true,
+        notification-threshold: notification-threshold,
+        subscribed-at: stacks-block-height,
+        last-notified: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (check-renewal-eligibility (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (let (
+    (renewal-settings (map-get? auto-renewal-settings { patient: patient, provider: provider, record-type: record-type }))
+    (consent-data (map-get? consent-records { patient: patient, provider: provider, record-type: record-type }))
+  )
+    (match renewal-settings
+      settings
+      (match consent-data
+        consent
+        (let ((blocks-until-expiration (- (get expires-at consent) stacks-block-height)))
+          (some {
+            eligible: (and 
+              (get enabled settings)
+              (< (get renewals-used settings) (get max-renewals settings))
+              (<= blocks-until-expiration (get threshold-blocks settings))
+              (get active consent)
+            ),
+            blocks-remaining: blocks-until-expiration,
+            renewals-remaining: (- (get max-renewals settings) (get renewals-used settings))
+          })
+        )
+        none
+      )
+      none
+    )
+  )
+)
+
+(define-read-only (get-auto-renewal-settings (patient principal) (provider principal) (record-type (string-ascii 50)))
+  (map-get? auto-renewal-settings { patient: patient, provider: provider, record-type: record-type })
+)
+
+(define-read-only (get-notification-subscription (provider principal) (patient principal) (record-type (string-ascii 50)))
+  (map-get? expiration-notifications { provider: provider, patient: patient, record-type: record-type })
 )
